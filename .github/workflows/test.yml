@@ -190,3 +190,15 @@ jobs:
             "NEXT_PUBLIC_MAPBOX_TOKEN=pk", "GPG_KEY=abc", "JWT_SECRET=s"]}}' | secret_env_names)
           test "$names" = DB_PASSWORD,JWT_SECRET
           if [[ "$names" == *hunter2* ]]; then exit 1; fi
+
+      - name: OIDC environment claim
+        run: |
+          set -euo pipefail
+          source scripts/sbom.sh
+          # A fake token with environment "Production": the value must come back clean.
+          payload=$(printf '{"environment":"Production"}' | base64 | tr '+/' '-_' | tr -d '=\n')
+          curl() { printf '{"value":"h.%s.s"}' "$payload"; }
+          ACTIONS_ID_TOKEN_REQUEST_URL=https://example.invalid/token?x=1
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN=t
+          env=$(oidc_environment)
+          test "$env" = production

@@ -545,7 +545,6 @@ post_sbom() {
   token=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
     "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=vizzhub" | jq -r .value) || return 1
   if [[ -z "$token" || "$token" == "null" ]]; then return 1; fi
-  echo "::add-mask::$token"
   response=$(gzip -c "$file" | curl -sS --fail-with-body \
     -X POST "${VIZZHUB_URL%/}/api/sbom/ingest" \
     -H "Authorization: Bearer ${token}" \
@@ -607,7 +606,6 @@ oidc_environment() {
   token=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
     "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=vizzhub" | jq -r .value) || return 1
   [[ -n "$token" && "$token" != "null" ]] || return 1
-  echo "::add-mask::$token"
   jq -rn --arg t "$token" '$t | split(".")[1] | gsub("-"; "+") | gsub("_"; "/")
     | . + ("=" * ((4 - length % 4) % 4)) | @base64d | fromjson | .environment // ""
     | ascii_downcase'
