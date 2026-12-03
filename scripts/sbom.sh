@@ -545,6 +545,7 @@ post_sbom() {
   token=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
     "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=vizzhub" | jq -r .value) || return 1
   if [[ -z "$token" || "$token" == "null" ]]; then return 1; fi
+  echo "::add-mask::$token"
   response=$(gzip -c "$file" | curl -sS --fail-with-body \
     -X POST "${VIZZHUB_URL%/}/api/sbom/ingest" \
     -H "Authorization: Bearer ${token}" \
@@ -599,16 +600,18 @@ cmd_summary() {
   } >> "${GITHUB_OUTPUT:-/dev/stdout}"
 }
 
-# Environment claim of the job's OIDC token, lowercased (GitHub names are case-insensitive).
-# Empty when the job declares no environment; fails when no token can be requested.
+# Sets OIDC_ENVIRONMENT to the environment claim of the job's OIDC token, lowercased
+# (GitHub names are case-insensitive); empty when the job declares no environment. Fails
+# when no token can be requested. Not meant for $(...): the mask must reach the runner.
 oidc_environment() {
   local token
   token=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
     "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=vizzhub" | jq -r .value) || return 1
   [[ -n "$token" && "$token" != "null" ]] || return 1
-  jq -rn --arg t "$token" '$t | split(".")[1] | gsub("-"; "+") | gsub("_"; "/")
+  echo "::add-mask::$token"
+  OIDC_ENVIRONMENT=$(jq -rn --arg t "$token" '$t | split(".")[1] | gsub("-"; "+") | gsub("_"; "/")
     | . + ("=" * ((4 - length % 4) % 4)) | @base64d | fromjson | .environment // ""
-    | ascii_downcase'
+    | ascii_downcase') || return 1
 }
 
 # Decides up front whether this run uploads at all, so a deploy to `dev` or a preview
@@ -619,10 +622,11 @@ cmd_gate() {
     echo "skip=false" >> "${GITHUB_OUTPUT:-/dev/stdout}"
     return 0
   fi
-  if ! env=$(oidc_environment); then
+  if ! oidc_environment; then
     echo "skip=false" >> "${GITHUB_OUTPUT:-/dev/stdout}"
     return 0
   fi
+  env=$OIDC_ENVIRONMENT
   if [[ "$env" =~ $ENVIRONMENT_RE ]]; then
     echo "Environment: ${env}"
     echo "skip=false" >> "${GITHUB_OUTPUT:-/dev/stdout}"

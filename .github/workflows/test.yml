@@ -200,5 +200,8 @@ jobs:
           curl() { printf '{"value":"h.%s.s"}' "$payload"; }
           ACTIONS_ID_TOKEN_REQUEST_URL=https://example.invalid/token?x=1
           ACTIONS_ID_TOKEN_REQUEST_TOKEN=t
-          env=$(oidc_environment)
-          test "$env" = production
+          out=$(mktemp)
+          oidc_environment > "$out"
+          test "$OIDC_ENVIRONMENT" = production
+          # The token is masked, and the mask is the only output.
+          test "$(cat "$out")" = "::add-mask::h.${payload}.s"
