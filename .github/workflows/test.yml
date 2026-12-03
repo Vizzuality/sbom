@@ -144,3 +144,49 @@ jobs:
           jq . "$RESULTS"
           test "$(jq -r 'map(.component) | sort | join(",")' "$RESULTS")" = cache-redis,proxy
           test "$SKIPPED" = 1
+
+  # id-token without environment: the claim has none, so the action stops before scanning.
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+
+      - name: Run the action (no environment: skipped)
+        id: sbom
+        uses: ./
+        with:
+          image: alpine:3.20
+          component: test
+
+      - name: Check nothing was scanned or uploaded
+        env:
+          RESULTS: ${{ steps.sbom.outputs.results }}
+          UPLOADED: ${{ steps.sbom.outputs.uploaded }}
+          SKIPPED: ${{ steps.sbom.outputs.skipped }}
+        run: |
+          set -euo pipefail
+          test "$UPLOADED" = 0
+          test "$SKIPPED" = 0
+          test "$(jq length "$RESULTS")" = 0
+
+  helpers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+
+      - name: Tag and secret-name checks
+        run: |
+          set -euo pipefail
+          source scripts/sbom.sh
+          is_mutable_ref redis:7-alpine
+          is_mutable_ref ghcr.io/org/app:production
+          # "! cmd" never trips set -e, so negative checks fail explicitly.
+          if is_mutable_ref redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe; then exit 1; fi
+          if is_mutable_ref ghcr.io/org/app:c2d06279be892b3449fbc577748c67d015015775; then exit 1; fi
+          names=$(jq -nc '{config: {Env: ["PATH=/x", "DB_PASSWORD=hunter2",
+            "NEXT_PUBLIC_MAPBOX_TOKEN=pk", "GPG_KEY=abc", "JWT_SECRET=s"]}}' | secret_env_names)
+          test "$names" = DB_PASSWORD,JWT_SECRET
+          if [[ "$names" == *hunter2* ]]; then exit 1; fi

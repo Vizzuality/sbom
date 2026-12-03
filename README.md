@@ -35,7 +35,13 @@ jobs:
 Reference the action by full commit SHA, never by a branch or tag.
 
 The job's `environment:` is what VizzHub records: it is read from the OIDC token, never from an
-input. A job without `environment:` gets a token without one and every upload is rejected.
+input. The action checks it first: when the job has no environment, or one that is not
+`production`, `staging`, `production-<x>` or `staging-<x>` (case-insensitive), it stops with a
+notice before scanning anything. So the step can sit in a deploy job that also deploys `dev` or
+previews: no `if:` needed, and those runs cost nothing.
+
+Declare `permissions:` with both `id-token: write` and `contents: read`: a job-level
+`permissions:` block replaces the defaults, so `id-token: write` alone breaks `actions/checkout`.
 
 ### Before adding `environment:` to a job
 
@@ -128,6 +134,16 @@ the servers run another one, for example `linux/arm64` on Graviton. If the index
 that platform the component is skipped with a warning rather than scanned for the wrong one. The
 SBOM metadata keeps the platform (`vizzhub:platform`) and the index digest
 (`vizzhub:index-digest`).
+
+### Warnings about the images
+
+- **Deployed by tag.** A notice for every image whose reference is a tag other than a commit SHA
+  (`redis:7-alpine`, `my-app:production`): the tag can move between the deploy and the scan.
+- **Secrets baked into the image.** A warning listing the names of `ENV` variables that look like
+  secrets (`*PASSWORD*`, `*SECRET*`, `*TOKEN*`, `*_KEY`, `DATABASE_URL`...), ignoring public
+  build-time prefixes (`NEXT_PUBLIC_`, `VITE_`...). Only names are read, never values. Anyone who can
+  pull the image can read them: pass them at runtime instead. Syft itself does not copy `ENV`
+  values into the SBOM.
 
 ### Pin third-party images by digest
 

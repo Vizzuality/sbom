@@ -109,11 +109,22 @@ runs:
         set -euo pipefail
         echo "work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/vizzhub-sbom.XXXXXX")" >> "$GITHUB_OUTPUT"
 
+    - name: Check the environment
+      id: gate
+      if: steps.prep.outcome == 'success'
+      shell: bash
+      continue-on-error: true
+      env:
+        SBOM_WORK: ${{ steps.prep.outputs.work }}
+        SBOM_UPLOAD: ${{ inputs.upload }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/sbom.sh" gate
+
     - name: Install Syft
       id: syft
       if: >-
+        steps.gate.outputs.skip != 'true' && (
         inputs.image != '' || inputs.images != '' || inputs.compose-file != '' ||
-        inputs.manifests != '' || inputs.source-path != ''
+        inputs.manifests != '' || inputs.source-path != '')
       shell: bash
       continue-on-error: true
       env:
@@ -162,7 +173,7 @@ runs:
     # $GITHUB_ACTION_PATH, not github.action_path: only the env var is mapped inside container jobs.
     - name: Collect images
       id: collect
-      if: steps.prep.outcome == 'success'
+      if: steps.prep.outcome == 'success' && steps.gate.outputs.skip != 'true'
       shell: bash
       continue-on-error: true
       env:
@@ -177,7 +188,7 @@ runs:
 
     - name: Scan images
       id: scan
-      if: steps.prep.outcome == 'success'
+      if: steps.prep.outcome == 'success' && steps.gate.outputs.skip != 'true'
       shell: bash
       continue-on-error: true
       env:
@@ -194,7 +205,7 @@ runs:
     - name: Platform document
       id: platform
       if: >-
-        steps.prep.outcome == 'success' && (inputs.platform != '' ||
+        steps.prep.outcome == 'success' && steps.gate.outputs.skip != 'true' && (inputs.platform != '' ||
         inputs.beanstalk-environment != '' || inputs.kubernetes == 'true')
       shell: bash
       continue-on-error: true
@@ -208,7 +219,9 @@ runs:
 
     - name: Upload to VizzHub
       id: upload
-      if: steps.prep.outcome == 'success' && inputs.upload == 'true'
+      if: >-
+        steps.prep.outcome == 'success' && steps.gate.outputs.skip != 'true' &&
+        inputs.upload == 'true'
       shell: bash
       continue-on-error: true
       env:
@@ -223,4 +236,5 @@ runs:
       continue-on-error: true
       env:
         SBOM_WORK: ${{ steps.prep.outputs.work }}
+        SBOM_GATE_SKIP: ${{ steps.gate.outputs.skip }}
       run: bash "$GITHUB_ACTION_PATH/scripts/sbom.sh" summary

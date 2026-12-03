@@ -257,6 +257,39 @@ resolve_digest() {
   printf '%s' "$digest"
 }
 
+notice() {
+  echo "::notice title=SBOM::$(escape "$@")"
+}
+
+# A tag the image could move away from: anything but a digest or a commit-SHA tag.
+is_mutable_ref() {
+  local ref=$1 last tag
+  [[ "$ref" == *@sha256:* ]] && return 1
+  last="${ref##*/}"
+  [[ "$last" == *:* ]] || return 0
+  tag="${last##*:}"
+  [[ ! "$tag" =~ ^[0-9a-f]{7,40}$ ]]
+}
+
+# Names (never values) of ENV variables that look like secrets, from an image config JSON
+# on stdin. Public build-time prefixes and base-image signing keys are not secrets.
+secret_env_names() {
+  jq -r '(.config.Env // [])[] | split("=")[0]' \
+    | grep -iE '(SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE_KEY|API_KEY|ACCESS_KEY|CREDENTIAL|DATABASE_URL|_DSN$)' \
+    | grep -vE '^(NEXT_PUBLIC_|VITE_|PUBLIC_|REACT_APP_|EXPO_PUBLIC_)' \
+    | grep -vxE 'GPG_KEY' \
+    | sort -u | paste -sd, -
+}
+
+check_secret_env() {
+  local comp=$1 key=$2 names
+  names=$(docker buildx imagetools inspect "$key" --format '{{json .Image}}' </dev/null \
+    2>/dev/null | secret_env_names) || return 0
+  if [[ -n "$names" ]]; then
+    warn "'${comp}' (${key}) has secret-looking ENV variables baked into the image: ${names}. Anyone who can pull it can read them; pass them at runtime instead."
+  fi
+}
+
 # Records which platform was scanned and, for a multi-arch image, its index digest.
 annotate_image() {
   local file=$1 ref=$2 index platform
@@ -367,6 +400,9 @@ cmd_scan() {
 
   while IFS=$'\t' read -r comp ref <&3; do
     i=$((i + 1))
+    if is_mutable_ref "$ref"; then
+      notice "'${comp}' is deployed by tag (${ref}): the tag can move, so the image scanned may not be the one running. Deploy by digest or commit-SHA tag."
+    fi
     if ! digest=$(resolve_digest "$ref"); then
       skip "could not resolve a digest for ${ref} ('${comp}')"
       continue
@@ -381,6 +417,7 @@ cmd_scan() {
         continue
       fi
       annotate_image "$base" "$ref" || warn "could not record the platform of ${key}"
+      check_secret_env "$comp" "$key"
       printf '%s\t%s\n' "$key" "$base" >> "$WORK/scans.tsv"
     fi
     out=$base
@@ -549,7 +586,7 @@ cmd_summary() {
     | {kind: .[0], component: .[1], image: .[2], digest: .[3], file: .[4],
        components: (.[5] | tonumber)})' "$UPLOADS" > "$results"
   first=$(jq -c '(map(select(.kind == "image")) + .)[0] // {}' "$results")
-  if [[ ! -s "$UPLOADS" && "$skipped" == 0 ]]; then
+  if [[ ! -s "$UPLOADS" && "$skipped" == 0 && "${SBOM_GATE_SKIP:-}" != "true" ]]; then
     warn "nothing to scan: no image, source or platform input produced an SBOM"
   fi
   echo "SBOM: ${uploaded} uploaded, ${skipped} skipped, $(lines "$UPLOADS") generated"
@@ -563,12 +600,47 @@ cmd_summary() {
   } >> "${GITHUB_OUTPUT:-/dev/stdout}"
 }
 
+# Environment claim of the job's OIDC token, lowercased (GitHub names are case-insensitive).
+# Empty when the job declares no environment; fails when no token can be requested.
+oidc_environment() {
+  local token
+  token=$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+    "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=vizzhub" | jq -r .value) || return 1
+  [[ -n "$token" && "$token" != "null" ]] || return 1
+  echo "::add-mask::$token"
+  jq -rn --arg t "$token" '$t | split(".")[1] | gsub("-"; "+") | gsub("_"; "/")
+    | . + ("=" * ((4 - length % 4) % 4)) | @base64d | fromjson | .environment // ""
+    | ascii_downcase'
+}
+
+# Decides up front whether this run uploads at all, so a deploy to `dev` or a preview
+# costs nothing: VizzHub only accepts production and staging.
+cmd_gate() {
+  local env
+  if [[ "${SBOM_UPLOAD:-true}" != "true" || -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]]; then
+    echo "skip=false" >> "${GITHUB_OUTPUT:-/dev/stdout}"
+    return 0
+  fi
+  if ! env=$(oidc_environment); then
+    echo "skip=false" >> "${GITHUB_OUTPUT:-/dev/stdout}"
+    return 0
+  fi
+  if [[ "$env" =~ $ENVIRONMENT_RE ]]; then
+    echo "Environment: ${env}"
+    echo "skip=false" >> "${GITHUB_OUTPUT:-/dev/stdout}"
+  else
+    echo "::notice title=SBOM::$(escape "environment '${env:-none}' is not production or staging; no SBOM for this deploy")"
+    echo "skip=true" >> "${GITHUB_OUTPUT:-/dev/stdout}"
+  fi
+}
+
 main() {
   if [[ -z "$WORK" || ! -d "$WORK" ]]; then
     warn "SBOM work directory missing; nothing done"
     return 0
   fi
   case "${1:-}" in
+    gate) cmd_gate ;;
     collect) cmd_collect ;;
     scan) cmd_scan ;;
     platform) cmd_platform ;;
@@ -579,4 +651,7 @@ main() {
   return 0
 }
 
-main "$@"
+# Sourced by the tests to reach single functions.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
