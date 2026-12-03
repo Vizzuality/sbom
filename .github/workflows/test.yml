@@ -1,0 +1,112 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The action never fails the job, so every test asserts on its outputs.
+jobs:
+  single:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+
+      - name: Run the action (single image, no upload)
+        id: sbom
+        uses: ./
+        with:
+          image: alpine:3.20
+          component: test
+          upload: "false"
+
+      - name: Check the SBOM
+        env:
+          SBOM_FILE: ${{ steps.sbom.outputs.sbom-file }}
+          DIGEST: ${{ steps.sbom.outputs.digest }}
+          COMPONENTS: ${{ steps.sbom.outputs.components }}
+          UPLOADED: ${{ steps.sbom.outputs.uploaded }}
+          SKIPPED: ${{ steps.sbom.outputs.skipped }}
+        run: |
+          set -euo pipefail
+          test -s "$SBOM_FILE"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$(jq -r .bomFormat "$SBOM_FILE")" = CycloneDX
+          test "$COMPONENTS" -gt 0
+          test "$UPLOADED" = 0
+          test "$SKIPPED" = 0
+          gzip -c "$SBOM_FILE" | gzip -t
+          echo "OK: $COMPONENTS components, digest $DIGEST"
+
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+
+      # "cache" repeats "web"'s image: scanned once, still two SBOMs.
+      - name: Run the action (images list, no upload)
+        id: sbom
+        uses: ./
+        with:
+          images: |
+            web=nginx:1.27-alpine
+            cache=redis:7
+            proxy=nginx:1.27-alpine
+          platform: |
+            nginx=1.27
+          upload: "false"
+
+      - name: Check the SBOMs
+        env:
+          RESULTS: ${{ steps.sbom.outputs.results }}
+          SKIPPED: ${{ steps.sbom.outputs.skipped }}
+        run: |
+          set -euo pipefail
+          jq . "$RESULTS"
+          test "$(jq 'map(select(.kind == "image")) | length' "$RESULTS")" = 3
+          test "$(jq -r 'map(.component) | sort | join(",")' "$RESULTS")" = cache,platform,proxy,web
+          test "$(jq -r '[.[] | select(.component == "web" or .component == "proxy") | .digest]
+            | unique | length' "$RESULTS")" = 1
+          jq -e '.[] | select(.kind == "platform") | .image == "platform:production"' "$RESULTS"
+          jq -e 'all(.[]; .components > 0 and (.digest | test("^sha256:[0-9a-f]{64}$")))' "$RESULTS"
+          test "$SKIPPED" = 0
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+
+      - name: Write a compose file
+        run: |
+          mkdir -p "$RUNNER_TEMP/compose/app"
+          cat > "$RUNNER_TEMP/compose/compose.yml" <<'YAML'
+          services:
+            app:
+              build: ./app
+            Cache_Redis:
+              image: redis:7
+            proxy:
+              image: nginx:1.27-alpine
+          YAML
+
+      - name: Run the action (compose, no upload)
+        id: sbom
+        uses: ./
+        with:
+          compose-file: ${{ runner.temp }}/compose/compose.yml
+          upload: "false"
+
+      # "app" has only build:, so it is skipped with a warning; the service name is sanitized.
+      - name: Check the SBOMs
+        env:
+          RESULTS: ${{ steps.sbom.outputs.results }}
+          SKIPPED: ${{ steps.sbom.outputs.skipped }}
+        run: |
+          set -euo pipefail
+          jq . "$RESULTS"
+          test "$(jq -r 'map(.component) | sort | join(",")' "$RESULTS")" = cache-redis,proxy
+          test "$SKIPPED" = 1

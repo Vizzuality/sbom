@@ -1,0 +1,229 @@
+name: VizzHub SBOM
+description: >-
+  Generate CycloneDX SBOMs for the images a job deployed (single image, a list, a compose file
+  or rendered Kubernetes manifests), optionally merged with a source scan, plus a platform
+  document, and upload them to VizzHub. Never fails the calling job: any error becomes a
+  workflow warning.
+author: Vizzuality
+
+inputs:
+  image:
+    description: Image reference that was deployed (tag or digest). Needs `component`.
+    required: false
+    default: ""
+  component:
+    description: Component name for `image` (lowercase, e.g. api, client)
+    required: false
+    default: ""
+  images:
+    description: One `component=ref` per line, e.g. `api=ghcr.io/org/api:sha`
+    required: false
+    default: ""
+  compose-file:
+    description: Compose file; every service with an `image` is scanned, the service name is the component
+    required: false
+    default: ""
+  compose-profiles:
+    description: Compose profiles to enable, comma or space separated
+    required: false
+    default: ""
+  manifests:
+    description: >-
+      Rendered Kubernetes YAML (e.g. `helm template` output); containers and initContainers of
+      Deployments, StatefulSets, DaemonSets, Jobs and CronJobs are scanned, the container name is
+      the component
+    required: false
+    default: ""
+  source-path:
+    description: Directory scanned for lockfiles; merged into every image SBOM, or only `source-component`
+    required: false
+    default: ""
+  source-component:
+    description: >-
+      Component the source is merged into. If no image of this run has it, the source is
+      uploaded on its own under this name (static frontends)
+    required: false
+    default: ""
+  platform:
+    description: One `name=version` per line for the runtime platform (e.g. `nginx=1.24`)
+    required: false
+    default: ""
+  beanstalk-environment:
+    description: Elastic Beanstalk environment name; records its platform version (needs AWS credentials)
+    required: false
+    default: ""
+  kubernetes:
+    description: "`true` records the Kubernetes server version from `kubectl version`"
+    required: false
+    default: "false"
+  environment:
+    description: >-
+      Label for the platform document (`platform:<environment>`). Must match the job's
+      environment; the environment VizzHub records always comes from the OIDC token.
+    required: false
+    default: production
+  vizzhub-url:
+    description: Base URL of VizzHub
+    required: false
+    default: https://hub.vizzuality.com
+  syft-version:
+    description: Syft release to install (without the leading v)
+    required: false
+    default: "1.57.2"
+  upload:
+    description: Upload the SBOMs to VizzHub (set to false to only generate them)
+    required: false
+    default: "true"
+
+outputs:
+  uploaded:
+    description: Number of SBOMs uploaded
+    value: ${{ steps.summary.outputs.uploaded }}
+  skipped:
+    description: Number of components (or uploads) that produced no SBOM in VizzHub
+    value: ${{ steps.summary.outputs.skipped }}
+  results:
+    description: Path to a JSON array of the generated SBOMs (kind, component, image, digest, file, components)
+    value: ${{ steps.summary.outputs.results }}
+  sbom-file:
+    description: Path to the first image's CycloneDX JSON file
+    value: ${{ steps.summary.outputs.sbom-file }}
+  digest:
+    description: Resolved manifest digest of the first image
+    value: ${{ steps.summary.outputs.digest }}
+  components:
+    description: Number of components in the first image's SBOM
+    value: ${{ steps.summary.outputs.components }}
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare SBOM workspace
+      id: prep
+      shell: bash
+      continue-on-error: true
+      run: |
+        set -euo pipefail
+        echo "work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/vizzhub-sbom.XXXXXX")" >> "$GITHUB_OUTPUT"
+
+    - name: Install Syft
+      id: syft
+      if: >-
+        inputs.image != '' || inputs.images != '' || inputs.compose-file != '' ||
+        inputs.manifests != '' || inputs.source-path != ''
+      shell: bash
+      continue-on-error: true
+      env:
+        SYFT_VERSION: ${{ inputs.syft-version }}
+        # Keep in sync with the syft-version default. Pinned from the immutable v1.57.2
+        # release's syft_1.57.2_checksums.txt (matches the GitHub asset digests).
+        PINNED_VERSION: "1.57.2"
+        PINNED_SHA256_linux_amd64: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
+        PINNED_SHA256_linux_arm64: 8efe605309c98798e1ee0cffdcf8c05ca26819b4cd44c0b03650f1e963e9bdb6
+        PINNED_SHA256_darwin_amd64: 73c6100bc43fbcc1c99aed3428d859c6289c4076be7e296dde7e427324c15908
+        PINNED_SHA256_darwin_arm64: 38afbcc03a9d9afac2d7572432fd2c435e051e03930582ea90f4710ffb515224
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS:-Linux}" in
+          Linux) os=linux ;;
+          macOS) os=darwin ;;
+          *) echo "::warning title=SBOM::unsupported runner OS ${RUNNER_OS}"; exit 1 ;;
+        esac
+        case "${RUNNER_ARCH:-X64}" in
+          X64) arch=amd64 ;;
+          ARM64) arch=arm64 ;;
+          *) echo "::warning title=SBOM::unsupported runner arch ${RUNNER_ARCH}"; exit 1 ;;
+        esac
+        asset="syft_${SYFT_VERSION}_${os}_${arch}.tar.gz"
+        base="https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}"
+        dir="${RUNNER_TEMP}/syft-${SYFT_VERSION}"
+        mkdir -p "$dir"
+        cd "$dir"
+        curl -fsSL --retry 3 -o "$asset" "$base/$asset"
+        if [[ "$SYFT_VERSION" == "$PINNED_VERSION" ]]; then
+          pinned_var="PINNED_SHA256_${os}_${arch}"
+          expected="${!pinned_var}"
+        else
+          # Overridden version: no pin available, trust the release's own checksums file.
+          sums="syft_${SYFT_VERSION}_checksums.txt"
+          curl -fsSL --retry 3 -o "$sums" "$base/$sums"
+          expected=$(awk -v f="$asset" '$2 == f { print $1 }' "$sums")
+        fi
+        if command -v sha256sum >/dev/null; then
+          actual=$(sha256sum "$asset" | awk '{ print $1 }')
+        else
+          actual=$(shasum -a 256 "$asset" | awk '{ print $1 }')
+        fi
+        if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$actual" != "$expected" ]]; then
+          echo "::warning title=SBOM::checksum mismatch for ${asset}"
+          exit 1
+        fi
+        echo "${asset}: sha256 OK"
+        tar -xzf "$asset" syft
+        echo "bin=$dir/syft" >> "$GITHUB_OUTPUT"
+        "$dir/syft" version | head -n 2
+
+    # $GITHUB_ACTION_PATH, not github.action_path: only the env var is mapped inside container jobs.
+    - name: Collect images
+      id: collect
+      if: steps.prep.outcome == 'success'
+      shell: bash
+      continue-on-error: true
+      env:
+        SBOM_WORK: ${{ steps.prep.outputs.work }}
+        SBOM_IMAGE: ${{ inputs.image }}
+        SBOM_COMPONENT: ${{ inputs.component }}
+        SBOM_IMAGES: ${{ inputs.images }}
+        SBOM_COMPOSE_FILE: ${{ inputs.compose-file }}
+        SBOM_COMPOSE_PROFILES: ${{ inputs.compose-profiles }}
+        SBOM_MANIFESTS: ${{ inputs.manifests }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/sbom.sh" collect
+
+    - name: Scan images
+      id: scan
+      if: steps.prep.outcome == 'success'
+      shell: bash
+      continue-on-error: true
+      env:
+        SBOM_WORK: ${{ steps.prep.outputs.work }}
+        SBOM_SYFT: ${{ steps.syft.outputs.bin }}
+        SBOM_SOURCE_PATH: ${{ inputs.source-path }}
+        SBOM_SOURCE_COMPONENT: ${{ inputs.source-component }}
+        # Packages only: per-file entries multiply the document size by ~4 and
+        # would land as thousands of "file" components in the inventory.
+        SYFT_FILE_METADATA_SELECTION: none
+      run: bash "$GITHUB_ACTION_PATH/scripts/sbom.sh" scan
+
+    - name: Platform document
+      id: platform
+      if: >-
+        steps.prep.outcome == 'success' && (inputs.platform != '' ||
+        inputs.beanstalk-environment != '' || inputs.kubernetes == 'true')
+      shell: bash
+      continue-on-error: true
+      env:
+        SBOM_WORK: ${{ steps.prep.outputs.work }}
+        SBOM_PLATFORM: ${{ inputs.platform }}
+        SBOM_BEANSTALK_ENVIRONMENT: ${{ inputs.beanstalk-environment }}
+        SBOM_KUBERNETES: ${{ inputs.kubernetes }}
+        SBOM_ENVIRONMENT: ${{ inputs.environment }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/sbom.sh" platform
+
+    - name: Upload to VizzHub
+      id: upload
+      if: steps.prep.outcome == 'success' && inputs.upload == 'true'
+      shell: bash
+      continue-on-error: true
+      env:
+        SBOM_WORK: ${{ steps.prep.outputs.work }}
+        VIZZHUB_URL: ${{ inputs.vizzhub-url }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/sbom.sh" upload
+
+    - name: SBOM summary
+      id: summary
+      if: always() && steps.prep.outcome == 'success'
+      shell: bash
+      continue-on-error: true
+      env:
+        SBOM_WORK: ${{ steps.prep.outputs.work }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/sbom.sh" summary
