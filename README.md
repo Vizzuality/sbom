@@ -68,6 +68,7 @@ is needed. They combine: one run can scan a compose file and a list of extra ima
 | `compose-file` | | Compose file. Every service with an `image:` is scanned under the service name; services with only `build:` are skipped with a warning. The file is read with `docker compose config`, so `${VAR}` is interpolated from the job's environment. |
 | `compose-profiles` | | Profiles to enable, comma or space separated. |
 | `manifests` | | Rendered Kubernetes YAML (e.g. `helm template` output). Containers and initContainers of Deployments, StatefulSets, DaemonSets, Jobs and CronJobs are scanned under the container name. |
+| `image-platform` | runner's | Platform the servers run, e.g. `linux/arm64`. See [Multi-arch images](#multi-arch-images). |
 | `source-path` | | Directory scanned for lockfiles (`syft scan dir:`). See [Source](#source). |
 | `source-component` | | Component the source is merged into. See [Source](#source). |
 | `platform` | | One `name=version` per line, e.g. `nginx=1.24`. See [Platform](#platform). |
@@ -75,7 +76,6 @@ is needed. They combine: one run can scan a compose file and a list of extra ima
 | `kubernetes` | `false` | `true` records the cluster version from `kubectl version`. Needs a configured `kubectl`. |
 | `environment` | `production` | Label for the platform document only (`platform:<environment>`). Set it to the job's environment: in a staging job, leave it out and the platform document is labelled `platform:production`. |
 | `vizzhub-url` | `https://hub.vizzuality.com` | |
-| `syft-version` | `1.57.2` | Syft release, without the `v`. |
 | `upload` | `true` | `false` only generates the SBOMs (used by this repo's tests). |
 
 Component names that come from compose services or container names are made valid: lowercased,
@@ -92,31 +92,49 @@ two names is scanned once and uploaded once per name. Names you give explicitly 
 | `uploaded` | Number of SBOMs uploaded. |
 | `skipped` | Number of components or documents that did not reach VizzHub (unresolvable image, failed scan, build-only service, rejected upload...). Each has a warning. |
 | `results` | Path to a JSON array with one entry per generated SBOM: `kind` (`image`, `source`, `platform`), `component`, `image`, `digest`, `file`, `components`. |
-| `sbom-file`, `digest`, `components` | The first image's SBOM path, manifest digest and component count. |
+| `sbom-file`, `digest`, `components` | The first image's SBOM path, scanned manifest digest and component count. |
 
 ## What it does
 
 1. Downloads the pinned Syft release for the runner (`linux_amd64` on GitHub-hosted runners) and
-   verifies it against the SHA-256 pinned in `action.yml`. If you override `syft-version`, there is
-   no pin, so it verifies against that release's `syft_<version>_checksums.txt`. Syft is not
-   downloaded when the run only records the platform.
+   verifies it against the SHA-256 pinned in `action.yml`; on a mismatch nothing is scanned. The
+   Syft version cannot be overridden: upgrading it is a new release of this action, with new pins.
+   Syft is not downloaded when the run only records the platform.
 2. Collects the images from every input and resolves each reference to its manifest digest with
-   `docker buildx imagetools inspect`. Then it scans `<image name>@<digest>` straight from the
+   `docker buildx imagetools inspect` (for a multi-arch image, the manifest of one platform: see
+   below). Then it scans `<image name>@<digest>` straight from the
    registry with `syft scan registry:...`, so each SBOM describes exactly the bytes that were
    deployed. Only packages are recorded (`SYFT_FILE_METADATA_SELECTION=none`): per-file entries
    would multiply the size by about 4.
 3. Adds the source and platform documents, if asked.
 4. For each SBOM, requests a GitHub OIDC token with audience `vizzhub` and sends the gzipped
-   document to `POST /api/sbom/ingest` with the headers `X-Sbom-Image`, `X-Sbom-Digest` and
-   `X-Sbom-Component`. One upload per component and digest.
+   document to `POST /api/sbom/ingest` with the headers `X-Sbom-Image`, `X-Sbom-Digest`,
+   `X-Sbom-Component` and `X-Sbom-Expected-Components`. One upload per component and digest.
+
+`X-Sbom-Expected-Components` lists every component the run meant to upload, including the ones
+whose scan failed. VizzHub uses it to flag a deploy where some images reached it and others did
+not: that deploy stays `missing` in the coverage check, with the failed components named.
 
 VizzHub trusts only the verified token for the repository, commit, ref, environment and run.
 Uploads are accepted from repositories owned by Vizzuality that belong to a live project, and only
 from production and staging environments.
 
-**Multi-arch images.** Syft scans the image for the runner's platform only (usually
-`linux/amd64`). For a multi-arch image the recorded digest may be the index digest, which covers
-every platform, while the package list comes from the runner's platform alone.
+### Multi-arch images
+
+For a multi-arch image (an index), the action picks the manifest of one platform, scans it and
+records that manifest's digest, so the SBOM always matches one concrete image. The platform is
+`image-platform`, or the runner's when it is empty (`linux/amd64` on `ubuntu-latest`). Set it when
+the servers run another one, for example `linux/arm64` on Graviton. If the index has no image for
+that platform the component is skipped with a warning rather than scanned for the wrong one. The
+SBOM metadata keeps the platform (`vizzhub:platform`) and the index digest
+(`vizzhub:index-digest`).
+
+### Pin third-party images by digest
+
+The action resolves tags when it runs, after the deploy. For your own images tagged with the commit
+SHA in a registry with immutable tags that is the same image. For a third-party tag such as
+`redis:7-alpine` it is not: the tag may move between the server's pull and the scan. Deploy those by
+digest (`redis:7-alpine@sha256:...`) and pass the same reference to the action.
 
 ### Source
 

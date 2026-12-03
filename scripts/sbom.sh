@@ -15,6 +15,7 @@ REF_RE='^[A-Za-z0-9][A-Za-z0-9._/:@-]*$'
 MAX_REF_LENGTH=512   # VizzHub's limit; not in the regex: macOS caps {m,n} at 255
 ENVIRONMENT_RE='^(production|staging)(-[a-z0-9][a-z0-9-]*)?$'
 PROFILE_RE='^[A-Za-z0-9][A-Za-z0-9_.-]*$'
+PLATFORM_RE='^[a-z0-9]+/[a-z0-9]+(/[a-z0-9]+)?$'
 SEP=$'\x1f'
 
 WORK="${SBOM_WORK:-}"
@@ -211,16 +212,73 @@ image_name() {
   printf '%s' "$name"
 }
 
+# os/arch[/variant] scanned from a multi-arch image: the input, else the runner's own.
+scan_platform() {
+  local arch
+  if [[ -n "${SBOM_IMAGE_PLATFORM:-}" ]]; then
+    printf '%s' "$SBOM_IMAGE_PLATFORM"
+    return 0
+  fi
+  case "${RUNNER_ARCH:-X64}" in
+    ARM64) arch=arm64 ;;
+    ARM) arch=arm ;;
+    *) arch=amd64 ;;
+  esac
+  printf 'linux/%s' "$arch"
+}
+
+# Prints the digest to scan: the image's own, or for a multi-arch index the manifest of
+# scan_platform (Syft would otherwise pick the runner's, whatever the servers run).
+# The index digest, if any, goes to digests.tsv for the SBOM metadata.
 resolve_digest() {
-  local ref=$1 digest
+  local ref=$1 platform manifest digest index=""
   digest=$(awk -F '\t' -v r="$ref" '$1 == r { print $2; exit }' "$WORK/digests.tsv")
   if [[ -z "$digest" ]]; then
-    digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' </dev/null \
-      | jq -r '.digest // empty') || return 1
+    platform=$(scan_platform)
+    manifest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' </dev/null) \
+      || return 1
+    if jq -e '.manifests | type == "array"' <<< "$manifest" >/dev/null 2>&1; then
+      index=$(jq -r '.digest // empty' <<< "$manifest")
+      digest=$(jq -r --arg p "$platform" '
+        ($p | split("/")) as [$os, $arch, $variant]
+        | [.manifests[] | select(.platform.os == $os and .platform.architecture == $arch
+            and ($variant == null or .platform.variant == $variant))][0].digest // empty
+        ' <<< "$manifest")
+      if [[ -z "$digest" ]]; then
+        warn "${ref} has no ${platform} image; set image-platform to the servers' platform"
+        return 1
+      fi
+    else
+      digest=$(jq -r '.digest // empty' <<< "$manifest")
+    fi
     [[ "$digest" =~ $DIGEST_RE ]] || return 1
-    printf '%s\t%s\n' "$ref" "$digest" >> "$WORK/digests.tsv"
+    printf '%s\t%s\t%s\t%s\n' "$ref" "$digest" "$index" "$platform" >> "$WORK/digests.tsv"
   fi
   printf '%s' "$digest"
+}
+
+# Records which platform was scanned and, for a multi-arch image, its index digest.
+annotate_image() {
+  local file=$1 ref=$2 index platform
+  index=$(awk -F '\t' -v r="$ref" '$1 == r { print $3; exit }' "$WORK/digests.tsv")
+  platform=$(awk -F '\t' -v r="$ref" '$1 == r { print $4; exit }' "$WORK/digests.tsv")
+  jq -c --arg i "$index" --arg p "$platform" '
+    .metadata.properties = ((.metadata.properties // [])
+      + (if $i != "" then [{name: "vizzhub:platform", value: $p},
+                           {name: "vizzhub:index-digest", value: $i}] else [] end))' \
+    "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+}
+
+# Components this run means to upload, sent with every SBOM so VizzHub can tell a
+# partial upload (one image failed) from a complete one.
+write_expected() {
+  local source_comp=${SBOM_SOURCE_COMPONENT:-}
+  {
+    [[ ! -f "$TARGETS" ]] || cut -f1 "$TARGETS"
+    if [[ -n "${SBOM_SOURCE_PATH:-}" && "$source_comp" =~ $COMPONENT_RE ]]; then
+      echo "$source_comp"
+    fi
+  } | sort -u | paste -sd, - > "$WORK/expected"
 }
 
 record_upload() {
@@ -276,6 +334,13 @@ cmd_scan() {
   : > "$WORK/digests.tsv"
   : > "$WORK/scans.tsv"
   mkdir -p "$WORK/out"
+  write_expected
+  if [[ -n "${SBOM_IMAGE_PLATFORM:-}" && ! "$SBOM_IMAGE_PLATFORM" =~ $PLATFORM_RE ]]; then
+    while IFS=$'\t' read -r comp ref <&3; do
+      skip "image-platform '${SBOM_IMAGE_PLATFORM}' must look like linux/arm64; no SBOM for '${comp}'"
+    done 3< "$TARGETS"
+    return 0
+  fi
   if [[ -z "$syft" || ! -x "$syft" ]]; then
     while IFS=$'\t' read -r comp ref <&3; do
       skip "Syft is not available; no SBOM for '${comp}'"
@@ -315,6 +380,7 @@ cmd_scan() {
         skip "Syft could not scan ${key} ('${comp}')"
         continue
       fi
+      annotate_image "$base" "$ref" || warn "could not record the platform of ${key}"
       printf '%s\t%s\n' "$key" "$base" >> "$WORK/scans.tsv"
     fi
     out=$base
@@ -451,6 +517,7 @@ post_sbom() {
     -H "X-Sbom-Image: ${image}" \
     -H "X-Sbom-Digest: ${digest}" \
     -H "X-Sbom-Component: ${comp}" \
+    -H "X-Sbom-Expected-Components: $(cat "$WORK/expected" 2>/dev/null)" \
     --data-binary @-) || { print_indented "$response"; return 1; }
   print_indented "$response"
 }

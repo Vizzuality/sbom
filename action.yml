@@ -34,6 +34,13 @@ inputs:
       the component
     required: false
     default: ""
+  image-platform:
+    description: >-
+      Platform the servers run, e.g. `linux/arm64` (default: the runner's, `linux/amd64` on
+      `ubuntu-latest`). From a multi-arch image only this platform's manifest is scanned, and its
+      digest is the one recorded.
+    required: false
+    default: ""
   source-path:
     description: Directory scanned for lockfiles; merged into every image SBOM, or only `source-component`
     required: false
@@ -66,10 +73,6 @@ inputs:
     description: Base URL of VizzHub
     required: false
     default: https://hub.vizzuality.com
-  syft-version:
-    description: Syft release to install (without the leading v)
-    required: false
-    default: "1.57.2"
   upload:
     description: Upload the SBOMs to VizzHub (set to false to only generate them)
     required: false
@@ -114,10 +117,10 @@ runs:
       shell: bash
       continue-on-error: true
       env:
-        SYFT_VERSION: ${{ inputs.syft-version }}
-        # Keep in sync with the syft-version default. Pinned from the immutable v1.57.2
-        # release's syft_1.57.2_checksums.txt (matches the GitHub asset digests).
-        PINNED_VERSION: "1.57.2"
+        # Pinned from the immutable v1.57.2 release's syft_1.57.2_checksums.txt (matches the
+        # GitHub asset digests). No version input: a Syft upgrade is a new action release, so
+        # every binary this action runs is checked against a hash reviewed in this repository.
+        SYFT_VERSION: "1.57.2"
         PINNED_SHA256_linux_amd64: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
         PINNED_SHA256_linux_arm64: 8efe605309c98798e1ee0cffdcf8c05ca26819b4cd44c0b03650f1e963e9bdb6
         PINNED_SHA256_darwin_amd64: 73c6100bc43fbcc1c99aed3428d859c6289c4076be7e296dde7e427324c15908
@@ -140,15 +143,8 @@ runs:
         mkdir -p "$dir"
         cd "$dir"
         curl -fsSL --retry 3 -o "$asset" "$base/$asset"
-        if [[ "$SYFT_VERSION" == "$PINNED_VERSION" ]]; then
-          pinned_var="PINNED_SHA256_${os}_${arch}"
-          expected="${!pinned_var}"
-        else
-          # Overridden version: no pin available, trust the release's own checksums file.
-          sums="syft_${SYFT_VERSION}_checksums.txt"
-          curl -fsSL --retry 3 -o "$sums" "$base/$sums"
-          expected=$(awk -v f="$asset" '$2 == f { print $1 }' "$sums")
-        fi
+        pinned_var="PINNED_SHA256_${os}_${arch}"
+        expected="${!pinned_var}"
         if command -v sha256sum >/dev/null; then
           actual=$(sha256sum "$asset" | awk '{ print $1 }')
         else
@@ -189,6 +185,7 @@ runs:
         SBOM_SYFT: ${{ steps.syft.outputs.bin }}
         SBOM_SOURCE_PATH: ${{ inputs.source-path }}
         SBOM_SOURCE_COMPONENT: ${{ inputs.source-component }}
+        SBOM_IMAGE_PLATFORM: ${{ inputs.image-platform }}
         # Packages only: per-file entries multiply the document size by ~4 and
         # would land as thousands of "file" components in the inventory.
         SYFT_FILE_METADATA_SELECTION: none

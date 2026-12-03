@@ -74,6 +74,40 @@ jobs:
           jq -e '.[] | select(.kind == "platform") | .image == "platform:production"' "$RESULTS"
           jq -e 'all(.[]; .components > 0 and (.digest | test("^sha256:[0-9a-f]{64}$")))' "$RESULTS"
           test "$SKIPPED" = 0
+          test "$(cat "$(dirname "$RESULTS")/expected")" = cache,proxy,web
+          # Multi-arch: the runner's platform manifest is scanned, the index digest kept apart.
+          web=$(jq -r '.[] | select(.component == "web") | .file' "$RESULTS")
+          jq -e '.metadata.properties | from_entries | ."vizzhub:platform" == "linux/amd64"
+            and (."vizzhub:index-digest" | test("^sha256:"))' "$web"
+          test "$(jq -r '.metadata.properties | from_entries | ."vizzhub:index-digest"' "$web")" \
+            != "$(jq -r '.[] | select(.component == "web") | .digest' "$RESULTS")"
+
+  platform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+
+      - name: Run the action (arm64 from a multi-arch image, no upload)
+        id: sbom
+        uses: ./
+        with:
+          images: |
+            arm=alpine:3.20
+          image-platform: linux/arm64
+          upload: "false"
+
+      - name: Check the arm64 manifest was scanned
+        env:
+          RESULTS: ${{ steps.sbom.outputs.results }}
+          DIGEST: ${{ steps.sbom.outputs.digest }}
+          SBOM_FILE: ${{ steps.sbom.outputs.sbom-file }}
+        run: |
+          set -euo pipefail
+          expected=$(docker buildx imagetools inspect alpine:3.20 --format '{{json .Manifest}}' \
+            | jq -r '.manifests[] | select(.platform.architecture == "arm64") | .digest')
+          test "$DIGEST" = "$expected"
+          jq -e '.metadata.properties | from_entries | ."vizzhub:platform" == "linux/arm64"' \
+            "$SBOM_FILE"
 
   compose:
     runs-on: ubuntu-latest
